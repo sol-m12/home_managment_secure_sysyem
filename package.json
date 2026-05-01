@@ -3,18 +3,21 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "node --env-file=.env.local server.js",
     "build": "next build",
-    "start": "next start",
+    "start": "node --env-file=.env.local server.js",
     "lint": "eslint"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
     "jose": "^6.2.3",
     "mongoose": "^9.6.1",
+    "mqtt": "^5.15.1",
     "next": "16.2.4",
     "react": "19.2.4",
     "react-dom": "19.2.4",
+    "socket.io": "^4.8.3",
+    "socket.io-client": "^4.8.3",
     "zod": "^4.4.1"
   },
   "devDependencies": {
