@@ -1,4 +1,5 @@
-@import "tailwindcss";
+/* Project-relative path avoids Turbopack resolving "tailwindcss" from a parent folder that has package-lock.json */
+@import "../../node_modules/tailwindcss/index.css";
 
 :root {
   --background: #ffffff;

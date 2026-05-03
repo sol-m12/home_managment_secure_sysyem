@@ -1,13 +1,23 @@
 import bcrypt from "bcryptjs";
-import { NextRequest } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 import { connectToDB } from "@/lib/db";
+import { CONTROL_KEYS, USER_ROLES } from "@/lib/constants";
 import { UserModel } from "@/lib/models/User";
 import { SecurityAlertModel } from "@/lib/models/SecurityAlert";
 import { signupSchema } from "@/lib/validations/auth";
-import { apiError, apiSuccess } from "@/lib/http";
+import { signAuthToken } from "@/lib/auth";
+import { apiError } from "@/lib/http";
 
 export async function POST(req: NextRequest) {
-  await connectToDB();
+  try {
+    await connectToDB();
+  } catch {
+    return apiError(
+      "Cannot reach MongoDB. Start MongoDB and check MONGODB_URI in .env.local.",
+      503
+    );
+  }
+
   const json = await req.json();
   const parsed = signupSchema.safeParse(json);
   if (!parsed.success) return apiError(parsed.error.message, 400);
@@ -16,7 +26,10 @@ export async function POST(req: NextRequest) {
   const existing = await UserModel.findOne({ email });
   if (existing) return apiError("User already exists.", 409);
 
-  if (role === "guest" && !guestExpiryDate) {
+  const usersCount = await UserModel.countDocuments();
+  const effectiveRole = usersCount === 0 ? USER_ROLES.ADMIN : role;
+
+  if (effectiveRole === USER_ROLES.GUEST && !guestExpiryDate) {
     return apiError("Guest account must have an expiry date.", 400);
   }
 
@@ -25,10 +38,13 @@ export async function POST(req: NextRequest) {
     fullName,
     email,
     passwordHash,
-    role,
-    guestExpiryDate: role === "guest" ? new Date(guestExpiryDate as string) : null,
+    role: effectiveRole,
+    guestExpiryDate:
+      effectiveRole === USER_ROLES.GUEST ? new Date(guestExpiryDate as string) : null,
+    allowedControls: effectiveRole === USER_ROLES.ADMIN ? [...CONTROL_KEYS] : [],
   });
-  if (role === "guest") {
+
+  if (effectiveRole === USER_ROLES.GUEST) {
     await SecurityAlertModel.create({
       title: "Guest account created",
       message: `${fullName} has temporary access until ${new Date(guestExpiryDate as string).toLocaleString()}.`,
@@ -37,16 +53,39 @@ export async function POST(req: NextRequest) {
     });
   }
 
-  return apiSuccess(
+  const token = await signAuthToken({
+    userId: String(user._id),
+    fullName: user.fullName,
+    email: user.email,
+    role: user.role,
+    guestExpiryDate: user.guestExpiryDate?.toISOString() ?? null,
+    allowedControls: user.allowedControls ?? [],
+  });
+
+  const res = NextResponse.json(
     {
-      user: {
-        id: String(user._id),
-        fullName: user.fullName,
-        email: user.email,
-        role: user.role,
-        guestExpiryDate: user.guestExpiryDate,
+      success: true,
+      data: {
+        user: {
+          id: String(user._id),
+          fullName: user.fullName,
+          email: user.email,
+          role: user.role,
+          guestExpiryDate: user.guestExpiryDate,
+          allowedControls: user.allowedControls ?? [],
+        },
       },
     },
-    201
+    { status: 201 }
   );
+
+  res.cookies.set("auth_token", token, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "lax",
+    maxAge: 60 * 60 * 24 * 7,
+    path: "/",
+  });
+
+  return res;
 }

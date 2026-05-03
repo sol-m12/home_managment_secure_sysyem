@@ -1,7 +1,7 @@
 import bcrypt from "bcryptjs";
 import { NextRequest } from "next/server";
 import { connectToDB } from "@/lib/db";
-import { USER_ROLES } from "@/lib/constants";
+import { CONTROL_KEYS, USER_ROLES } from "@/lib/constants";
 import { UserModel } from "@/lib/models/User";
 import { SecurityAlertModel } from "@/lib/models/SecurityAlert";
 import { requireRoles } from "@/lib/rbac";
@@ -37,6 +37,7 @@ export async function POST(req: NextRequest) {
     passwordHash,
     role,
     guestExpiryDate: role === USER_ROLES.GUEST ? new Date(guestExpiryDate) : null,
+    allowedControls: role === USER_ROLES.ADMIN ? [...CONTROL_KEYS] : [],
   });
   if (role === USER_ROLES.GUEST) {
     await SecurityAlertModel.create({
@@ -47,4 +48,42 @@ export async function POST(req: NextRequest) {
     });
   }
   return apiSuccess({ user }, 201);
+}
+
+export async function PATCH(req: NextRequest) {
+  const gate = await requireRoles(req, [USER_ROLES.ADMIN]);
+  if (gate.response) return gate.response;
+  await connectToDB();
+
+  const { userId, allowedControls, role } = await req.json();
+  if (!userId) {
+    return apiError("userId is required.", 400);
+  }
+
+  const update: {
+    role?: string;
+    allowedControls?: string[];
+  } = {};
+
+  if (role) {
+    if (!Object.values(USER_ROLES).includes(role)) {
+      return apiError("Invalid role value.", 400);
+    }
+    update.role = role;
+  }
+
+  if (allowedControls) {
+    if (!Array.isArray(allowedControls)) {
+      return apiError("allowedControls must be an array.", 400);
+    }
+    const invalid = allowedControls.find((key) => !CONTROL_KEYS.includes(key));
+    if (invalid) {
+      return apiError(`Invalid allowed control: ${invalid}`, 400);
+    }
+    update.allowedControls = allowedControls;
+  }
+
+  const user = await UserModel.findByIdAndUpdate(userId, update, { new: true });
+  if (!user) return apiError("User not found.", 404);
+  return apiSuccess({ user });
 }

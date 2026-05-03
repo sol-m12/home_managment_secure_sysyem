@@ -1,5 +1,5 @@
 import { Schema, model, models, InferSchemaType } from "mongoose";
-import { USER_ROLES } from "@/lib/constants";
+import { CONTROL_KEYS, USER_ROLES } from "@/lib/constants";
 
 const userSchema = new Schema(
   {
@@ -13,6 +13,11 @@ const userSchema = new Schema(
     },
     isActive: { type: Boolean, default: true },
     guestExpiryDate: { type: Date, default: null },
+    allowedControls: {
+      type: [String],
+      enum: CONTROL_KEYS,
+      default: [],
+    },
   },
   { timestamps: true }
 );

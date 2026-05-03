@@ -1,17 +1,18 @@
 import { SignJWT, jwtVerify } from "jose";
 import { NextRequest } from "next/server";
-import { UserRole } from "@/lib/constants";
+import { ControlKey, UserRole } from "@/lib/constants";
 
 const JWT_SECRET = process.env.JWT_SECRET || "change-me-in-env";
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || "7d";
 const encodedSecret = new TextEncoder().encode(JWT_SECRET);
 
-type AuthTokenPayload = {
+export type AuthTokenPayload = {
   userId: string;
   fullName: string;
   email: string;
   role: UserRole;
   guestExpiryDate?: string | null;
+  allowedControls?: ControlKey[];
 };
 
 export async function signAuthToken(payload: AuthTokenPayload) {

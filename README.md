@@ -1,36 +1,97 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# HomeAuto: MQTT + Auth + Dashboard
 
-## Getting Started
+This project provides:
+- Role-based auth (Admin / Family / Guest)
+- Real-time control dashboard via Socket.IO
+- MQTT publishing/subscribing via HiveMQ Cloud
+- Admin page for assigning which controls each user can use
+- Camera page for USB camera stream + authorization status square
 
-First, run the development server:
+## Run Project
 
+1) Install dependencies:
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm install
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+2) Configure `.env.local`:
+```env
+MONGODB_URI=mongodb://127.0.0.1:27017/home_automation
+JWT_SECRET=your_secret
+JWT_EXPIRES_IN=7d
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+MQTT_HOST=your-cluster.s1.eu.hivemq.cloud
+MQTT_PORT=8883
+MQTT_PROTOCOL=mqtts
+MQTT_USERNAME=your_username
+MQTT_PASSWORD=your_password
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+NEXT_PUBLIC_SOCKET_URL=http://localhost:3000
+SOCKET_IO_CORS_ORIGIN=http://localhost:3000
+NEXT_PUBLIC_CAMERA_STREAM_URL=http://localhost:8080/video
+```
 
-## Learn More
+3) Start app:
+```bash
+npm run dev
+```
 
-To learn more about Next.js, take a look at the following resources:
+4) Open:
+- `http://localhost:3000` (home)
+- `http://localhost:3000/auth/login`
+- `http://localhost:3000/dashboard` (controls, protected)
+- `http://localhost:3000/admin/users` (admin access management)
+- `http://localhost:3000/camera` (camera + auth status square)
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Access Control Rules
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+- `/dashboard`, `/admin/*`, `/camera` require login.
+- Admin can control all devices.
+- Family/Guest can control only items granted by Admin:
+  - `LIGHT_1`, `LIGHT_2`, `LIGHT_3`, `DOOR`, `WINDOW`, `FAN`
 
-## Deploy on Vercel
+## MQTT Topic Contract
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+### Control topics (published from dashboard)
+- `sensor/light/1` => `ON` | `OFF`
+- `sensor/light/2` => `ON` | `OFF`
+- `sensor/light/3` => `ON` | `OFF`
+- `sensor/light/all` => `ON` | `OFF`
+- `sensor/door` => `OPEN` | `CLOSE`
+- `sensor/window` => `OPEN` | `CLOSE`
+- `sensor/fan` => `ON` | `OFF`
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+### Status topics (published by ESP32 / device side)
+- `sensor/alert/led` => `ON` | `OFF` (automatic unauthorized alert)
+- `sensor/alert/buzzer` => `ON` | `OFF` (automatic unauthorized alert)
+- `sensor/authorization/status` => `AUTHORIZED` | `UNAUTHORIZED` | `UNKNOWN`
+
+## Subscribe to MQTT (HiveMQ)
+
+Use MQTTX / MQTT Explorer:
+- Host: `MQTT_HOST`
+- Port: `8883`
+- TLS: enabled
+- Username/Password: from env
+- Subscribe topic filter:
+```text
+sensor/#
+```
+
+Then click dashboard controls and observe incoming messages.
+
+## ESP32 Subscribe Example
+
+ESP32 should subscribe to:
+```text
+sensor/#
+```
+
+and process:
+- lights/door/window/fan control topics for actions
+- publish LED/Buzzer/Authorization status back to status topics
+
+## Notes
+
+- Camera page is display-only (no ML included yet).
+- LED and buzzer are shown as status only (not manually controlled in UI).

@@ -1,15 +1,34 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 const http = require("http");
+const path = require("path");
+
+/** Absolute path to this app (must match node_modules + tailwind here). */
+const projectRoot = path.resolve(__dirname);
+process.chdir(projectRoot);
+
+const dev = process.env.NODE_ENV !== "production";
+/** Parent-folder lockfiles can confuse Turbopack; clear so `webpack: true` can take effect. */
+if (dev) {
+  delete process.env.TURBOPACK;
+}
+
 const next = require("next");
 const { Server } = require("socket.io");
 const { createMqttService } = require("./src/server/mqttService");
 const { setupSocketHandlers } = require("./src/server/socketHandlers");
 
-const dev = process.env.NODE_ENV !== "production";
 const hostname = "0.0.0.0";
 const port = Number(process.env.PORT || 3000);
 
-const app = next({ dev, hostname, port });
+// Turbopack dev resolves @import "tailwindcss" from the wrong monorepo root when a
+// parent folder has package-lock.json (e.g. C:\Users\...\package-lock.json). Webpack dev avoids that.
+const app = next({
+  dev,
+  hostname,
+  port,
+  dir: projectRoot,
+  ...(dev ? { webpack: true } : {}),
+});
 const handle = app.getRequestHandler();
 
 app
