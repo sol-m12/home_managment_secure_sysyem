@@ -4,9 +4,12 @@
   "private": true,
   "scripts": {
     "dev": "node --env-file=.env.local server.js",
+    "development": "node --env-file=.env.local server.js",
     "build": "next build",
     "start": "node --env-file=.env.local server.js",
-    "lint": "eslint"
+    "lint": "eslint",
+    "camera-backend": "python ml/sol.py",
+    "recognition-worker": "python backend/face_recognition_worker.py"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",

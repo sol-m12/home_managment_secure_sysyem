@@ -3,11 +3,9 @@ import type { NextRequest } from "next/server";
 
 const PROTECTED_PREFIXES = ["/dashboard", "/admin", "/camera"];
 
-export function middleware(req: NextRequest) {
+export function proxy(req: NextRequest) {
   const { pathname } = req.nextUrl;
-  const needsAuth = PROTECTED_PREFIXES.some((prefix) =>
-    pathname.startsWith(prefix)
-  );
+  const needsAuth = PROTECTED_PREFIXES.some((prefix) => pathname.startsWith(prefix));
 
   if (!needsAuth) return NextResponse.next();
 

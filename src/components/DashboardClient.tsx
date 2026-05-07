@@ -42,12 +42,35 @@ type SensorState = {
   fan: "ON" | "OFF";
   led: "ON" | "OFF";
   buzzer: "ON" | "OFF";
+  pir1: "MOTION" | "NO_MOTION";
+  pir2: "MOTION" | "NO_MOTION";
+  servo: "ROTATING" | "IDLE";
+  smoke: "SMOKE_DETECTED" | "NO_SMOKE";
+  camera: "ACTIVE" | "DISCONNECTED";
   authorization: string;
+  customTopics?: Record<string, string>;
   mqttConnected?: boolean;
   mqttConfigured?: boolean;
 };
 
-type CommandKey = DeviceCommandKey;
+type CommandKey = DeviceCommandKey | "BUZZER";
+type CommandStateKey =
+  | "light1"
+  | "light2"
+  | "light3"
+  | "door"
+  | "window"
+  | "fan"
+  | "buzzer";
+type CustomMode = "SUBSCRIBE" | "PUBLISH" | "BOTH";
+type CustomDevice = {
+  _id: string;
+  name: string;
+  type: string;
+  topic: string;
+  mode: CustomMode;
+  defaultPayload?: string;
+};
 
 const INITIAL_STATE: SensorState = {
   light1: "OFF",
@@ -58,7 +81,13 @@ const INITIAL_STATE: SensorState = {
   fan: "OFF",
   led: "OFF",
   buzzer: "OFF",
+  pir1: "NO_MOTION",
+  pir2: "NO_MOTION",
+  servo: "IDLE",
+  smoke: "NO_SMOKE",
+  camera: "DISCONNECTED",
   authorization: "UNKNOWN",
+  customTopics: {},
   mqttConnected: false,
   mqttConfigured: false,
 };
@@ -71,6 +100,7 @@ const COMMAND_LABELS: Record<CommandKey, string> = {
   DOOR: "Door",
   WINDOW: "Window",
   FAN: "Fan",
+  BUZZER: "Buzzer",
 };
 
 const COMMAND_TOPICS: Record<CommandKey, string> = {
@@ -81,15 +111,17 @@ const COMMAND_TOPICS: Record<CommandKey, string> = {
   DOOR: "sensor/door",
   WINDOW: "sensor/window",
   FAN: "sensor/fan",
+  BUZZER: "sensor/buzzer",
 };
 
-const COMMAND_STATE_KEY: Partial<Record<CommandKey, keyof SensorState>> = {
+const COMMAND_STATE_KEY: Partial<Record<CommandKey, CommandStateKey>> = {
   LIGHT_1: "light1",
   LIGHT_2: "light2",
   LIGHT_3: "light3",
   DOOR: "door",
   WINDOW: "window",
   FAN: "fan",
+  BUZZER: "buzzer",
 };
 
 function getSocketUrl() {
@@ -116,7 +148,16 @@ function getCommandOptions(commandKey: CommandKey) {
 }
 
 function getStatusColor(status: string) {
-  if (status === "ON" || status === "OPEN") return "text-emerald-400";
+  if (
+    status === "ON" ||
+    status === "OPEN" ||
+    status === "ACTIVE" ||
+    status === "MOTION" ||
+    status === "ROTATING" ||
+    status === "SMOKE_DETECTED"
+  ) {
+    return "text-emerald-400";
+  }
   return "text-rose-400";
 }
 
@@ -142,6 +183,27 @@ export default function DashboardClient() {
   const [textCmd, setTextCmd] = useState("");
   const [commandHistory, setCommandHistory] = useState<string[]>([]);
   const [nlError, setNlError] = useState("");
+  const [customDevices, setCustomDevices] = useState<CustomDevice[]>([]);
+  const [showAddCustom, setShowAddCustom] = useState(false);
+  const [savingCustom, setSavingCustom] = useState(false);
+  const [customForm, setCustomForm] = useState({
+    name: "",
+    type: "CUSTOM",
+    topic: "",
+    mode: "SUBSCRIBE" as CustomMode,
+    defaultPayload: "",
+  });
+  const [editingDeviceId, setEditingDeviceId] = useState<string | null>(null);
+  const [editForm, setEditForm] = useState({
+    name: "",
+    topic: "",
+    mode: "SUBSCRIBE" as CustomMode,
+    defaultPayload: "",
+    type: "CUSTOM",
+  });
+  const [publishDraft, setPublishDraft] = useState<Record<string, string>>({});
+  const [deleteBusyId, setDeleteBusyId] = useState<string | null>(null);
+  const [saveEditBusy, setSaveEditBusy] = useState(false);
 
   useEffect(() => {
     setVoiceSupported(Boolean(getSpeechRecognitionCtor()));
@@ -223,11 +285,57 @@ export default function DashboardClient() {
     };
   }, [currentUser]);
 
+  useEffect(() => {
+    if (!currentUser) return;
+    const loadCustomDevices = async () => {
+      try {
+        const response = await fetch("/api/devices", { credentials: "include" });
+        const payload = await response.json();
+        if (!response.ok || !payload.success) return;
+        const devices = (payload.data?.devices || []) as CustomDevice[];
+        const filtered = devices.filter((d) => String(d.topic || "").trim());
+        setCustomDevices(filtered);
+      } catch {
+        /* noop */
+      }
+    };
+    void loadCustomDevices();
+  }, [currentUser]);
+
+  useEffect(() => {
+    setPublishDraft((prev) => {
+      const next = { ...prev };
+      for (const d of customDevices) {
+        if (next[d._id] === undefined) {
+          next[d._id] = d.defaultPayload ?? "";
+        }
+      }
+      for (const key of Object.keys(next)) {
+        if (!customDevices.some((d) => d._id === key)) delete next[key];
+      }
+      return next;
+    });
+  }, [customDevices]);
+
+  useEffect(() => {
+    if (!connected || !customDevices.length) return;
+    const socket = socketRef.current;
+    if (!socket?.connected) return;
+    for (const device of customDevices) {
+      if (device.mode === "SUBSCRIBE" || device.mode === "BOTH") {
+        socket.emit("custom-device-register", {
+          topic: device.topic,
+          mode: device.mode,
+        });
+      }
+    }
+  }, [connected, customDevices]);
+
   const allowedControls = Array.isArray(currentUser?.allowedControls)
     ? currentUser.allowedControls
     : [];
 
-  function canControl(commandKey: CommandKey) {
+  function canControl(commandKey: CommandKey): boolean {
     if (!currentUser) return false;
     if (currentUser.role === "ADMIN") return true;
     if (commandKey === "LIGHT_ALL") {
@@ -250,6 +358,153 @@ export default function DashboardClient() {
       return;
     }
     socket.emit("sensor-command", { commandKey, action });
+  }
+
+  function publishCustomDevice(device: CustomDevice, payload?: string) {
+    if (!currentUser || currentUser.role !== "ADMIN") {
+      setError("Only admin can publish custom topics.");
+      return;
+    }
+    const socket = socketRef.current;
+    if (!socket?.connected) {
+      setError("Not connected to server. Run npm run dev (not next dev alone).");
+      return;
+    }
+    const body = String(payload ?? device.defaultPayload ?? "").trim();
+    socket.emit("custom-topic-publish", {
+      topic: device.topic,
+      payload: body || "ON",
+    });
+  }
+
+  async function saveCustomDevice() {
+    if (!currentUser || currentUser.role !== "ADMIN") {
+      setError("Only admin can add custom devices.");
+      return;
+    }
+    if (!customForm.name.trim() || !customForm.topic.trim()) {
+      setError("Custom name and topic are required.");
+      return;
+    }
+    setSavingCustom(true);
+    setError("");
+    try {
+      const response = await fetch("/api/devices", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          name: customForm.name.trim(),
+          type: customForm.type,
+          topic: customForm.topic.trim(),
+          mode: customForm.mode,
+          defaultPayload: customForm.defaultPayload.trim(),
+        }),
+      });
+      const payload = await response.json();
+      if (!response.ok || !payload.success) {
+        setError(payload?.error?.message || "Failed to add custom device.");
+        return;
+      }
+      const created = payload.data.device as CustomDevice;
+      setCustomDevices((prev) => [...prev, created]);
+      if (created.mode === "SUBSCRIBE" || created.mode === "BOTH") {
+        socketRef.current?.emit("custom-device-register", {
+          topic: created.topic,
+          mode: created.mode,
+        });
+      }
+      setShowAddCustom(false);
+      setCustomForm({
+        name: "",
+        type: "CUSTOM",
+        topic: "",
+        mode: "SUBSCRIBE",
+        defaultPayload: "",
+      });
+    } catch {
+      setError("Unable to save custom device.");
+    } finally {
+      setSavingCustom(false);
+    }
+  }
+
+  function startEditDevice(device: CustomDevice) {
+    if (currentUser?.role !== "ADMIN") return;
+    setShowAddCustom(false);
+    setEditingDeviceId(device._id);
+    setEditForm({
+      name: device.name,
+      topic: device.topic,
+      mode: device.mode,
+      defaultPayload: device.defaultPayload ?? "",
+      type: device.type || "CUSTOM",
+    });
+  }
+
+  async function saveEditedDevice(deviceId: string) {
+    if (currentUser?.role !== "ADMIN") return;
+    if (!editForm.name.trim() || !editForm.topic.trim()) {
+      setError("Edit: name and topic are required.");
+      return;
+    }
+    setSaveEditBusy(true);
+    setError("");
+    try {
+      const response = await fetch(`/api/devices/${deviceId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          name: editForm.name.trim(),
+          topic: editForm.topic.trim(),
+          mode: editForm.mode,
+          defaultPayload: editForm.defaultPayload.trim(),
+          type: editForm.type,
+        }),
+      });
+      const payload = await response.json();
+      if (!response.ok || !payload.success) {
+        setError(payload?.error?.message || "Failed to update device.");
+        return;
+      }
+      const updated = payload.data.device as CustomDevice;
+      setCustomDevices((prev) => prev.map((d) => (d._id === deviceId ? updated : d)));
+      setEditingDeviceId(null);
+    } catch {
+      setError("Unable to update device.");
+    } finally {
+      setSaveEditBusy(false);
+    }
+  }
+
+  async function deleteCustomDevice(device: CustomDevice) {
+    if (currentUser?.role !== "ADMIN") return;
+    if (!window.confirm(`Remove custom device "${device.name}"?`)) return;
+    setDeleteBusyId(device._id);
+    setError("");
+    try {
+      const response = await fetch(`/api/devices/${device._id}`, {
+        method: "DELETE",
+        credentials: "include",
+      });
+      const payload = await response.json();
+      if (!response.ok || !payload.success) {
+        setError(payload?.error?.message || "Failed to delete device.");
+        return;
+      }
+      setCustomDevices((prev) => prev.filter((d) => d._id !== device._id));
+      if (editingDeviceId === device._id) setEditingDeviceId(null);
+    } catch {
+      setError("Unable to delete device.");
+    } finally {
+      setDeleteBusyId(null);
+    }
+  }
+
+  function publishFromDraft(device: CustomDevice) {
+    const draft = (publishDraft[device._id] ?? "").trim();
+    publishCustomDevice(device, draft || undefined);
   }
 
   function pushHistory(entry: string) {
@@ -463,7 +718,19 @@ export default function DashboardClient() {
         </div>
 
         <header className="rounded-2xl border border-slate-700 bg-slate-900 p-6">
-          <h1 className="text-2xl font-semibold">Sensor Control Dashboard</h1>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <h1 className="text-2xl font-semibold">Sensor Control Dashboard</h1>
+            {currentUser.role === "ADMIN" ? (
+              <button
+                type="button"
+                className="rounded-lg border border-emerald-400 px-3 py-1 text-lg font-semibold text-emerald-200 hover:bg-emerald-500/10"
+                onClick={() => setShowAddCustom((v) => !v)}
+                title="Add custom device/sensor"
+              >
+                +
+              </button>
+            ) : null}
+          </div>
           <p className="mt-2 text-sm text-slate-300">
             Welcome, {currentUser.fullName} ({currentUser.role})
           </p>
@@ -514,6 +781,72 @@ export default function DashboardClient() {
             </p>
           </div>
           {error ? <p className="mt-3 text-sm text-rose-400">{error}</p> : null}
+
+          {showAddCustom ? (
+            <div className="mt-4 rounded-xl border border-slate-700 bg-slate-950/70 p-4">
+              <h3 className="text-sm font-semibold text-slate-100">Add Custom Device / Sensor</h3>
+              <div className="mt-3 grid gap-3 md:grid-cols-2">
+                <input
+                  value={customForm.name}
+                  onChange={(event) =>
+                    setCustomForm((prev) => ({ ...prev, name: event.target.value }))
+                  }
+                  placeholder="Device name"
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                />
+                <input
+                  value={customForm.topic}
+                  onChange={(event) =>
+                    setCustomForm((prev) => ({ ...prev, topic: event.target.value }))
+                  }
+                  placeholder="MQTT topic (e.g. sensor/pir3)"
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                />
+                <select
+                  value={customForm.mode}
+                  onChange={(event) =>
+                    setCustomForm((prev) => ({
+                      ...prev,
+                      mode: event.target.value as CustomMode,
+                    }))
+                  }
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                >
+                  <option value="SUBSCRIBE">Subscribe</option>
+                  <option value="PUBLISH">Publish</option>
+                  <option value="BOTH">Both</option>
+                </select>
+                <input
+                  value={customForm.defaultPayload}
+                  onChange={(event) =>
+                    setCustomForm((prev) => ({
+                      ...prev,
+                      defaultPayload: event.target.value,
+                    }))
+                  }
+                  placeholder="Default publish payload (optional)"
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                />
+              </div>
+              <div className="mt-3 flex gap-2">
+                <button
+                  type="button"
+                  className="rounded-md bg-emerald-500 px-3 py-2 text-sm font-semibold text-emerald-950 hover:bg-emerald-400 disabled:opacity-40"
+                  onClick={() => void saveCustomDevice()}
+                  disabled={savingCustom}
+                >
+                  {savingCustom ? "Saving..." : "Add"}
+                </button>
+                <button
+                  type="button"
+                  className="rounded-md border border-slate-600 px-3 py-2 text-sm hover:bg-slate-800"
+                  onClick={() => setShowAddCustom(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          ) : null}
         </header>
 
         <section className="rounded-2xl border border-slate-700 bg-slate-900 p-6">
@@ -639,7 +972,7 @@ export default function DashboardClient() {
                     const value = key ? state[key] : "N/A";
                     return (
                   <p
-                    className={`mt-1 text-sm font-semibold ${getStatusColor(value)}`}
+                    className={`mt-1 text-sm font-semibold ${getStatusColor(String(value ?? ""))}`}
                   >
                     Status: {value}
                   </p>
@@ -679,7 +1012,7 @@ export default function DashboardClient() {
                 const value = key ? state[key] : "N/A";
                 return (
               <p
-                className={`mt-1 text-sm font-semibold ${getStatusColor(value)}`}
+                className={`mt-1 text-sm font-semibold ${getStatusColor(String(value ?? ""))}`}
               >
                 Status: {value}
               </p>
@@ -715,15 +1048,235 @@ export default function DashboardClient() {
           </section>
           <section className="rounded-2xl border border-slate-700 bg-slate-900 p-5">
             <h2 className="text-lg font-medium">Buzzer (Unauthorized Alert)</h2>
-            <p className="mt-1 text-xs text-slate-400">MQTT topic: sensor/alert/buzzer</p>
+            <p className="mt-1 text-xs text-slate-400">MQTT topic: sensor/buzzer</p>
             <p className={`mt-2 text-lg font-bold ${getStatusColor(state.buzzer)}`}>
               {state.buzzer}
             </p>
             <p className="mt-1 text-xs text-slate-400">
-              Automatic status only. Controlled by unauthorized detection logic.
+              Active for unauthorized/smoke events. You can manually turn it off.
+            </p>
+            <button
+              type="button"
+              className="mt-3 rounded-md border border-amber-400 px-3 py-2 text-sm font-medium text-amber-100 hover:bg-amber-500/10 disabled:opacity-40"
+              onClick={() => sendCommand("BUZZER", "OFF")}
+              disabled={!canControl("BUZZER")}
+            >
+              Turn OFF Buzzer
+            </button>
+          </section>
+        </div>
+
+        <div className="grid gap-4 md:grid-cols-2">
+          <section className="rounded-2xl border border-slate-700 bg-slate-900 p-5">
+            <h2 className="text-lg font-medium">PIR 1</h2>
+            <p className="mt-1 text-xs text-slate-400">MQTT topic: sensor/pir1</p>
+            <p className={`mt-2 text-lg font-bold ${getStatusColor(state.pir1)}`}>
+              {state.pir1 === "MOTION" ? "Motion Detected" : "No Motion"}
+            </p>
+          </section>
+          <section className="rounded-2xl border border-slate-700 bg-slate-900 p-5">
+            <h2 className="text-lg font-medium">PIR 2</h2>
+            <p className="mt-1 text-xs text-slate-400">MQTT topic: sensor/pir2</p>
+            <p className={`mt-2 text-lg font-bold ${getStatusColor(state.pir2)}`}>
+              {state.pir2 === "MOTION" ? "Motion Detected" : "No Motion"}
             </p>
           </section>
         </div>
+
+        <div className="grid gap-4 md:grid-cols-2">
+          <section className="rounded-2xl border border-slate-700 bg-slate-900 p-5">
+            <h2 className="text-lg font-medium">Servo</h2>
+            <p className="mt-1 text-xs text-slate-400">MQTT topic: sensor/servo</p>
+            <p className={`mt-2 text-lg font-bold ${getStatusColor(state.servo)}`}>
+              {state.servo === "ROTATING" ? "Rotating" : "Idle"}
+            </p>
+          </section>
+          <section className="rounded-2xl border border-slate-700 bg-slate-900 p-5">
+            <h2 className="text-lg font-medium">Smoke Sensor</h2>
+            <p className="mt-1 text-xs text-slate-400">MQTT topic: sensor/smoke</p>
+            <p className={`mt-2 text-lg font-bold ${getStatusColor(state.smoke)}`}>
+              {state.smoke === "SMOKE_DETECTED" ? "Smoke Detected" : "No Smoke"}
+            </p>
+          </section>
+        </div>
+
+        {customDevices.length ? (
+          <section className="rounded-2xl border border-slate-700 bg-slate-900 p-5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-lg font-medium">Custom Devices / Sensors</h2>
+              <span className="text-xs text-slate-400">{customDevices.length} configured</span>
+            </div>
+            <div className="mt-4 grid gap-3 md:grid-cols-2">
+              {customDevices.map((device) => {
+                const latestValue = state.customTopics?.[device.topic] ?? "N/A";
+                const canPublish =
+                  (device.mode === "PUBLISH" || device.mode === "BOTH") &&
+                  currentUser.role === "ADMIN";
+                const isEditing = editingDeviceId === device._id;
+                return (
+                  <article
+                    key={device._id}
+                    className="rounded-xl border border-slate-700 bg-slate-950/60 p-4"
+                  >
+                    {!isEditing ? (
+                      <>
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <h3 className="text-base font-semibold">{device.name}</h3>
+                          {currentUser.role === "ADMIN" ? (
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                className="rounded border border-slate-500 px-2 py-1 text-xs hover:bg-slate-800"
+                                onClick={() => startEditDevice(device)}
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                className="rounded border border-rose-400 px-2 py-1 text-xs text-rose-100 hover:bg-rose-500/10 disabled:opacity-40"
+                                onClick={() => void deleteCustomDevice(device)}
+                                disabled={deleteBusyId === device._id}
+                              >
+                                {deleteBusyId === device._id ? "…" : "Delete"}
+                              </button>
+                            </div>
+                          ) : null}
+                        </div>
+                        <p className="mt-1 text-xs text-slate-400">Topic: {device.topic}</p>
+                        <p className="mt-1 text-xs text-slate-400">Mode: {device.mode}</p>
+                        <p
+                          className={`mt-2 text-sm font-semibold ${getStatusColor(
+                            String(latestValue)
+                          )}`}
+                          suppressHydrationWarning
+                        >
+                          Latest: {String(latestValue)}
+                        </p>
+                        {canPublish ? (
+                          <div className="mt-3 space-y-2">
+                            <label className="block text-xs uppercase tracking-wide text-slate-400">
+                              Payload to publish
+                            </label>
+                            <input
+                              value={publishDraft[device._id] ?? ""}
+                              onChange={(event) =>
+                                setPublishDraft((prev) => ({
+                                  ...prev,
+                                  [device._id]: event.target.value,
+                                }))
+                              }
+                              placeholder="Plain text (e.g. ON) or JSON payload"
+                              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                            />
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                className="rounded-md border border-emerald-400 px-3 py-2 text-sm text-emerald-100 hover:bg-emerald-500/10"
+                                onClick={() => publishFromDraft(device)}
+                              >
+                                Send
+                              </button>
+                              <button
+                                type="button"
+                                className="rounded-md border border-slate-500 px-3 py-2 text-sm hover:bg-slate-800"
+                                onClick={() =>
+                                  setPublishDraft((prev) => ({
+                                    ...prev,
+                                    [device._id]: device.defaultPayload ?? "",
+                                  }))
+                                }
+                              >
+                                Reset default
+                              </button>
+                              <button
+                                type="button"
+                                className="rounded-md border border-amber-400 px-3 py-2 text-sm text-amber-100 hover:bg-amber-500/10"
+                                onClick={() => publishCustomDevice(device, "OFF")}
+                              >
+                                Quick OFF
+                              </button>
+                            </div>
+                          </div>
+                        ) : null}
+                      </>
+                    ) : (
+                      <div className="space-y-2">
+                        <h3 className="text-base font-semibold">Edit device</h3>
+                        <input
+                          value={editForm.name}
+                          onChange={(event) =>
+                            setEditForm((prev) => ({ ...prev, name: event.target.value }))
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                          placeholder="Name"
+                        />
+                        <input
+                          value={editForm.topic}
+                          onChange={(event) =>
+                            setEditForm((prev) => ({ ...prev, topic: event.target.value }))
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                          placeholder="MQTT topic"
+                        />
+                        <select
+                          value={editForm.mode}
+                          onChange={(event) =>
+                            setEditForm((prev) => ({
+                              ...prev,
+                              mode: event.target.value as CustomMode,
+                            }))
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                        >
+                          <option value="SUBSCRIBE">Subscribe</option>
+                          <option value="PUBLISH">Publish</option>
+                          <option value="BOTH">Both</option>
+                        </select>
+                        <input
+                          value={editForm.defaultPayload}
+                          onChange={(event) =>
+                            setEditForm((prev) => ({
+                              ...prev,
+                              defaultPayload: event.target.value,
+                            }))
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                          placeholder="Default publish payload"
+                        />
+                        <div className="flex flex-wrap gap-2 pt-1">
+                          <button
+                            type="button"
+                            className="rounded-md bg-emerald-500 px-3 py-2 text-sm font-semibold text-emerald-950 hover:bg-emerald-400 disabled:opacity-40"
+                            onClick={() => void saveEditedDevice(device._id)}
+                            disabled={saveEditBusy}
+                          >
+                            {saveEditBusy ? "Saving…" : "Save"}
+                          </button>
+                          <button
+                            type="button"
+                            className="rounded-md border border-slate-600 px-3 py-2 text-sm hover:bg-slate-800"
+                            onClick={() => setEditingDeviceId(null)}
+                            disabled={saveEditBusy}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+          </section>
+        ) : null}
+
+        <section className="rounded-2xl border border-slate-700 bg-slate-900 p-5">
+          <h2 className="text-lg font-medium">Camera Status</h2>
+          <p className="mt-1 text-xs text-slate-400">MQTT topic: sensor/camera</p>
+          <p className={`mt-2 text-lg font-bold ${getStatusColor(state.camera)}`}>
+            {state.camera === "ACTIVE" ? "Active" : "Disconnected"}
+          </p>
+        </section>
 
         <section className="rounded-2xl border border-slate-700 bg-slate-900 p-5">
           <h2 className="text-lg font-medium">Authorization Status</h2>

@@ -26,18 +26,7 @@ async function verifySocketUser(socket) {
 function canExecuteCommand(userPayload, commandKey) {
   if (!userPayload) return false;
   if (userPayload.role === "ADMIN") return true;
-  if (!["FAMILY", "GUEST"].includes(String(userPayload.role))) return false;
-  const allowedControls = Array.isArray(userPayload.allowedControls)
-    ? userPayload.allowedControls
-    : [];
-  if (commandKey === "LIGHT_ALL") {
-    return (
-      allowedControls.includes("LIGHT_1") &&
-      allowedControls.includes("LIGHT_2") &&
-      allowedControls.includes("LIGHT_3")
-    );
-  }
-  return allowedControls.includes(commandKey);
+  return false;
 }
 
 function setupSocketHandlers({ io, mqttService }) {
@@ -66,6 +55,40 @@ function setupSocketHandlers({ io, mqttService }) {
         mqttService.publishCommand(commandKey, action);
       } catch (error) {
         socket.emit("command-error", error.message);
+      }
+    });
+
+    socket.on("custom-device-register", async (payload = {}) => {
+      const user = await verifySocketUser(socket);
+      if (!user) {
+        socket.emit("command-error", "Unauthorized.");
+        return;
+      }
+      const topic = String(payload.topic || "").trim();
+      const mode = String(payload.mode || "SUBSCRIBE").toUpperCase();
+      if (!topic) {
+        socket.emit("command-error", "Custom topic is required.");
+        return;
+      }
+      mqttService.registerCustomDevice({ topic, mode });
+      socket.emit("custom-device-registered", { topic, mode });
+    });
+
+    socket.on("custom-topic-publish", async (payload = {}) => {
+      const user = await verifySocketUser(socket);
+      if (!canExecuteCommand(user, "CUSTOM_TOPIC_PUBLISH")) {
+        socket.emit("command-error", "Unauthorized.");
+        return;
+      }
+      const topic = String(payload.topic || "").trim();
+      const value = String(payload.payload || "").trim();
+      if (!topic) {
+        socket.emit("command-error", "Custom topic is required.");
+        return;
+      }
+      const result = mqttService.publishCustomTopic(topic, value);
+      if (!result?.ok) {
+        socket.emit("command-error", `Publish failed: ${result?.reason || "unknown"}`);
       }
     });
   });

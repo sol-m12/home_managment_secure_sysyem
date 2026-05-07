@@ -9,6 +9,8 @@ This project provides:
 
 ## Run Project
 
+Local development uses **`npm run dev`** (custom server with Socket.IO + MQTT). Do not use `npm run build` just to run the app locally; building is only for production bundles.
+
 1) Install dependencies:
 ```bash
 npm install

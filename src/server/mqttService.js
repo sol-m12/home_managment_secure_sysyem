@@ -1,6 +1,11 @@
 /* eslint-disable @typescript-eslint/no-require-imports */
 const mqtt = require("mqtt");
-const { COMMANDS, SENSOR_TOPIC_PREFIX, TOPIC_TO_STATE_KEY } = require("./topics");
+const {
+  COMMANDS,
+  SENSOR_TOPIC_PREFIX,
+  TOPIC_TO_STATE_KEY,
+  STATUS_TOPICS,
+} = require("./topics");
 
 const DEFAULT_STATE = {
   light1: "OFF",
@@ -11,7 +16,13 @@ const DEFAULT_STATE = {
   fan: "OFF",
   led: "OFF",
   buzzer: "OFF",
+  pir1: "NO_MOTION",
+  pir2: "NO_MOTION",
+  servo: "IDLE",
+  smoke: "NO_SMOKE",
+  camera: "DISCONNECTED",
   authorization: "UNKNOWN",
+  customTopics: {},
   mqttConnected: false,
   mqttConfigured: false,
 };
@@ -34,9 +45,13 @@ function createMqttService({ onStateChange }) {
   const mqttUrl = process.env.MQTT_URL || (host ? `${protocol}://${host}:${port}` : "");
   const username = process.env.MQTT_USERNAME;
   const password = process.env.MQTT_PASSWORD;
+  const allowInsecureTls = String(process.env.MQTT_ALLOW_INSECURE || "").toLowerCase() === "true";
 
   const state = { ...DEFAULT_STATE, mqttConfigured: Boolean(mqttUrl) };
   let client = null;
+  let tlsWarned = false;
+  let smokeAlertActive = false;
+  const dynamicSubscriptions = new Set();
 
   function emitState() {
     onStateChange({ ...state });
@@ -50,13 +65,76 @@ function createMqttService({ onStateChange }) {
 
   function updateStateByTopic(topic, action) {
     const stateKey = TOPIC_TO_STATE_KEY[topic];
-    if (!stateKey) return;
+    if (!stateKey) {
+      state.customTopics[topic] = String(action || "");
+      emitState();
+      return;
+    }
     if (stateKey === "authorization") {
       state.authorization = String(action || "").toUpperCase();
     } else {
       state[stateKey] = String(action || "").toUpperCase();
     }
+
+    // Safety rule: when smoke is detected, force buzzer ON once until smoke clears.
+    if (stateKey === "smoke") {
+      const smokeState = String(action || "").toUpperCase();
+      if (smokeState === "SMOKE_DETECTED" && !smokeAlertActive) {
+        smokeAlertActive = true;
+        state.buzzer = "ON";
+        if (client && client.connected) {
+          client.publish("sensor/buzzer", "ON", { qos: 0 });
+        }
+      } else if (smokeState !== "SMOKE_DETECTED") {
+        smokeAlertActive = false;
+      }
+    }
+
     emitState();
+  }
+
+  function subscribeTopic(topic) {
+    const normalizedTopic = String(topic || "").trim();
+    if (!normalizedTopic || normalizedTopic.startsWith(`${SENSOR_TOPIC_PREFIX}/`)) return;
+
+    dynamicSubscriptions.add(normalizedTopic);
+
+    if (!client || !client.connected) return;
+
+    client.subscribe(normalizedTopic, { qos: 0 }, (err) => {
+      if (err) {
+        console.error("MQTT dynamic subscribe error:", err.message);
+      }
+    });
+  }
+
+  function unregisterCustomTopic(topic) {
+    const normalizedTopic = String(topic || "").trim();
+    if (!normalizedTopic) return;
+    delete state.customTopics[normalizedTopic];
+    dynamicSubscriptions.delete(normalizedTopic);
+    emitState();
+    if (client && client.connected && !normalizedTopic.startsWith(`${SENSOR_TOPIC_PREFIX}/`)) {
+      client.unsubscribe(normalizedTopic);
+    }
+  }
+
+  function syncCustomDeviceSubscription(prev = {}, next = {}) {
+    const pt = String(prev.topic || "").trim();
+    const pm = String(prev.mode || "SUBSCRIBE").toUpperCase();
+    const nt = String(next.topic || "").trim();
+    const nm = String(next.mode || "SUBSCRIBE").toUpperCase();
+
+    const prevSub = Boolean(pt && (pm === "SUBSCRIBE" || pm === "BOTH"));
+    const nextSub = Boolean(nt && (nm === "SUBSCRIBE" || nm === "BOTH"));
+
+    if (prevSub && (!nextSub || pt !== nt)) {
+      unregisterCustomTopic(pt);
+    }
+
+    if (nextSub && (!prevSub || pt !== nt)) {
+      registerCustomDevice({ topic: nt, mode: nm });
+    }
   }
 
   function applyCommandState(commandKey, action) {
@@ -74,6 +152,8 @@ function createMqttService({ onStateChange }) {
     if (commandKey === "DOOR") state.door = action;
     if (commandKey === "WINDOW") state.window = action;
     if (commandKey === "FAN") state.fan = action;
+    if (commandKey === "BUZZER") state.buzzer = action;
+    if (commandKey === "LED") state.led = action;
     emitState();
   }
 
@@ -94,6 +174,7 @@ function createMqttService({ onStateChange }) {
       password,
       reconnectPeriod: 1000,
       clientId: `homeauto_${Math.random().toString(16).slice(2)}`,
+      rejectUnauthorized: allowInsecureTls ? false : undefined,
     });
 
     client.on("connect", () => {
@@ -103,6 +184,9 @@ function createMqttService({ onStateChange }) {
           console.error("MQTT subscribe error:", err.message);
         }
       });
+      for (const topic of dynamicSubscriptions) {
+        client.subscribe(topic, { qos: 0 });
+      }
     });
 
     client.on("message", (topic, payload) => {
@@ -111,7 +195,26 @@ function createMqttService({ onStateChange }) {
     });
 
     client.on("error", (err) => {
-      console.error("MQTT connection error:", err.message);
+      const msg = err?.message || "mqtt";
+      if (
+        msg.includes("unable to verify the first certificate") ||
+        msg.includes("self signed certificate")
+      ) {
+        if (!tlsWarned) {
+          console.error(
+            "MQTT TLS certificate error. Set NODE_OPTIONS=--use-system-ca or MQTT_ALLOW_INSECURE=true (dev only)."
+          );
+          tlsWarned = true;
+        }
+        try {
+          client.end(true);
+        } catch {
+          /* noop */
+        }
+        setMqttConnected(false);
+        return;
+      }
+      console.error("MQTT connection error:", msg);
     });
 
     client.on("close", () => {
@@ -152,9 +255,62 @@ function createMqttService({ onStateChange }) {
     return { ...state };
   }
 
+  function publishCustomTopic(topic, payload) {
+    const normalizedTopic = String(topic || "").trim();
+    const normalizedPayload = String(payload || "").trim();
+    if (!normalizedTopic) return { ok: false, reason: "topic-required" };
+    if (!client || !client.connected) {
+      setMqttConnected(false);
+      return { ok: false, reason: "disconnected" };
+    }
+    client.publish(normalizedTopic, normalizedPayload, { qos: 0 });
+    state.customTopics[normalizedTopic] = normalizedPayload;
+    emitState();
+    return { ok: true };
+  }
+
+  function registerCustomDevice(device = {}) {
+    const topic = String(device.topic || "").trim();
+    const mode = String(device.mode || "SUBSCRIBE").toUpperCase();
+    if (!topic) return { ok: false, reason: "topic-required" };
+    if (mode === "SUBSCRIBE" || mode === "BOTH") {
+      subscribeTopic(topic);
+    }
+    return { ok: true };
+  }
+
+  function publishSecurityState({ authorization, led, buzzer }) {
+    const auth = String(authorization || state.authorization || "UNKNOWN").toUpperCase();
+    const ledAction = String(led || state.led || "OFF").toUpperCase();
+    const buzzerAction = String(buzzer || state.buzzer || "OFF").toUpperCase();
+
+    state.authorization = auth;
+    state.led = ledAction;
+    state.buzzer = buzzerAction;
+    emitState();
+
+    if (!client || !client.connected) {
+      setMqttConnected(false);
+      return { ok: false, reason: "disconnected" };
+    }
+
+    client.publish(STATUS_TOPICS.AUTHORIZATION, auth, { qos: 0 });
+    client.publish(STATUS_TOPICS.LED, ledAction, { qos: 0 });
+    client.publish(STATUS_TOPICS.BUZZER, buzzerAction, { qos: 0 });
+    // Compatibility topics requested for ESP direct actuation.
+    client.publish("sensor/led", ledAction, { qos: 0 });
+    client.publish("sensor/buzzer", buzzerAction, { qos: 0 });
+    return { ok: true };
+  }
+
   return {
     connect,
     publishCommand,
+    publishSecurityState,
+    publishCustomTopic,
+    registerCustomDevice,
+    unregisterCustomTopic,
+    syncCustomDeviceSubscription,
     getState,
   };
 }

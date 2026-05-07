@@ -16,15 +16,17 @@ const next = require("next");
 const { Server } = require("socket.io");
 const { createMqttService } = require("./src/server/mqttService");
 const { setupSocketHandlers } = require("./src/server/socketHandlers");
+const { setMqttService } = require("./src/server/mqttSingleton.cjs");
 
-const hostname = "0.0.0.0";
+const listenHost = process.env.LISTEN_HOST || "0.0.0.0";
+const nextHostname = process.env.NEXT_HOSTNAME || "localhost";
 const port = Number(process.env.PORT || 3000);
 
 // Turbopack dev resolves @import "tailwindcss" from the wrong monorepo root when a
 // parent folder has package-lock.json (e.g. C:\Users\...\package-lock.json). Webpack dev avoids that.
 const app = next({
   dev,
-  hostname,
+  hostname: nextHostname,
   port,
   dir: projectRoot,
   ...(dev ? { webpack: true } : {}),
@@ -46,12 +48,14 @@ app
         io.emit("sensor-state", state);
       },
     });
+    setMqttService(mqttService);
 
     setupSocketHandlers({ io, mqttService });
     mqttService.connect();
 
-    server.listen(port, hostname, () => {
-      console.log(`Server ready on http://${hostname}:${port}`);
+    server.listen(port, listenHost, () => {
+      console.log(`Server ready on http://localhost:${port}`);
+      console.log(`Alt URL: http://127.0.0.1:${port}`);
     });
   })
   .catch((error) => {

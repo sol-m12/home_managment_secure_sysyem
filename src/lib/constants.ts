@@ -6,7 +6,7 @@ export const USER_ROLES = {
 
 export type UserRole = (typeof USER_ROLES)[keyof typeof USER_ROLES];
 
-export const DEVICE_TYPES = ["LIGHT", "DOOR", "WINDOW"] as const;
+export const DEVICE_TYPES = ["LIGHT", "DOOR", "WINDOW", "SENSOR", "ACTUATOR", "CUSTOM"] as const;
 export type DeviceType = (typeof DEVICE_TYPES)[number];
 
 export const CONTROL_KEYS = [

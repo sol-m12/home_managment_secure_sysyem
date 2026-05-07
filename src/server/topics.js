@@ -1,5 +1,17 @@
 const SENSOR_TOPIC_PREFIX = "sensor";
-const SENSOR_TYPES = ["light", "door", "window", "fan", "led", "buzzer"];
+const SENSOR_TYPES = [
+  "light",
+  "door",
+  "window",
+  "fan",
+  "led",
+  "buzzer",
+  "pir1",
+  "pir2",
+  "servo",
+  "smoke",
+  "camera",
+];
 
 function getSensorTopic(sensorType) {
   return `${SENSOR_TOPIC_PREFIX}/${sensorType}`;
@@ -34,6 +46,14 @@ const COMMANDS = {
     topic: `${SENSOR_TOPIC_PREFIX}/fan`,
     actions: ["ON", "OFF"],
   },
+  LED: {
+    topic: `${SENSOR_TOPIC_PREFIX}/led`,
+    actions: ["ON", "OFF"],
+  },
+  BUZZER: {
+    topic: `${SENSOR_TOPIC_PREFIX}/buzzer`,
+    actions: ["ON", "OFF"],
+  },
 };
 
 const STATUS_TOPICS = {
@@ -49,9 +69,16 @@ const TOPIC_TO_STATE_KEY = {
   [`${SENSOR_TOPIC_PREFIX}/door`]: "door",
   [`${SENSOR_TOPIC_PREFIX}/window`]: "window",
   [`${SENSOR_TOPIC_PREFIX}/fan`]: "fan",
+  [`${SENSOR_TOPIC_PREFIX}/led`]: "led",
+  [`${SENSOR_TOPIC_PREFIX}/buzzer`]: "buzzer",
   [`${SENSOR_TOPIC_PREFIX}/alert/led`]: "led",
   [`${SENSOR_TOPIC_PREFIX}/alert/buzzer`]: "buzzer",
   [`${SENSOR_TOPIC_PREFIX}/authorization/status`]: "authorization",
+  [`${SENSOR_TOPIC_PREFIX}/pir1`]: "pir1",
+  [`${SENSOR_TOPIC_PREFIX}/pir2`]: "pir2",
+  [`${SENSOR_TOPIC_PREFIX}/servo`]: "servo",
+  [`${SENSOR_TOPIC_PREFIX}/smoke`]: "smoke",
+  [`${SENSOR_TOPIC_PREFIX}/camera`]: "camera",
 };
 
 module.exports = {
