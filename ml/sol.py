@@ -36,6 +36,7 @@ FACE_TOLERANCE = float(os.environ.get("FACE_TOLERANCE", "0.60"))
 KNOWN_FACES_REFRESH_SECONDS = float(os.environ.get("KNOWN_FACES_REFRESH_SECONDS", "20"))
 RECOGNITION_EVERY_N_FRAMES = int(os.environ.get("RECOGNITION_EVERY_N_FRAMES", "2"))
 DETECTION_SCALE = float(os.environ.get("DETECTION_SCALE", "0.50"))
+PREFER_USB_OVER_INDEX0 = os.environ.get("PREFER_USB_OVER_INDEX0", "true").strip().lower() == "true"
 
 _frame_lock = threading.Lock()
 _latest_jpeg: bytes = b""
@@ -164,7 +165,24 @@ def _load_faces_from_mongo() -> Tuple[List[np.ndarray], List[str]]:
 
 
 def _camera_indices() -> List[int]:
-    return [CAMERA_INDEX] + [i for i in range(MAX_CAMERA_INDEX + 1) if i != CAMERA_INDEX]
+    # On many Windows laptops, index 0 is the integrated camera.
+    # Prefer probing external camera indices first (usually 1..N), then fall back to index 0.
+    if not PREFER_USB_OVER_INDEX0:
+        return [CAMERA_INDEX] + [i for i in range(MAX_CAMERA_INDEX + 1) if i != CAMERA_INDEX]
+
+    preferred = []
+    if CAMERA_INDEX != 0:
+        preferred.append(CAMERA_INDEX)
+    preferred.extend([i for i in range(1, MAX_CAMERA_INDEX + 1) if i != CAMERA_INDEX])
+    preferred.append(0)
+    seen = set()
+    order: List[int] = []
+    for idx in preferred:
+        if idx in seen:
+            continue
+        seen.add(idx)
+        order.append(idx)
+    return order
 
 
 def _open_camera_once():
