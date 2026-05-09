@@ -36,10 +36,14 @@ FACE_TOLERANCE = float(os.environ.get("FACE_TOLERANCE", "0.60"))
 KNOWN_FACES_REFRESH_SECONDS = float(os.environ.get("KNOWN_FACES_REFRESH_SECONDS", "20"))
 RECOGNITION_EVERY_N_FRAMES = int(os.environ.get("RECOGNITION_EVERY_N_FRAMES", "2"))
 DETECTION_SCALE = float(os.environ.get("DETECTION_SCALE", "0.50"))
-PREFER_USB_OVER_INDEX0 = os.environ.get("PREFER_USB_OVER_INDEX0", "true").strip().lower() == "true"
+STREAM_FPS = int(os.environ.get("STREAM_FPS", str(CAMERA_FPS)))
+RECOGNITION_FPS = float(os.environ.get("RECOGNITION_FPS", "6"))
+ENCODE_DOWNSCALE = float(os.environ.get("ENCODE_DOWNSCALE", "1.0"))
 
 _frame_lock = threading.Lock()
 _latest_jpeg: bytes = b""
+_raw_lock = threading.Lock()
+_latest_frame_bgr: Optional[np.ndarray] = None
 _status_lock = threading.Lock()
 _latest_status = {
     "authorized": None,
@@ -165,24 +169,7 @@ def _load_faces_from_mongo() -> Tuple[List[np.ndarray], List[str]]:
 
 
 def _camera_indices() -> List[int]:
-    # On many Windows laptops, index 0 is the integrated camera.
-    # Prefer probing external camera indices first (usually 1..N), then fall back to index 0.
-    if not PREFER_USB_OVER_INDEX0:
-        return [CAMERA_INDEX] + [i for i in range(MAX_CAMERA_INDEX + 1) if i != CAMERA_INDEX]
-
-    preferred = []
-    if CAMERA_INDEX != 0:
-        preferred.append(CAMERA_INDEX)
-    preferred.extend([i for i in range(1, MAX_CAMERA_INDEX + 1) if i != CAMERA_INDEX])
-    preferred.append(0)
-    seen = set()
-    order: List[int] = []
-    for idx in preferred:
-        if idx in seen:
-            continue
-        seen.add(idx)
-        order.append(idx)
-    return order
+    return [CAMERA_INDEX] + [i for i in range(MAX_CAMERA_INDEX + 1) if i != CAMERA_INDEX]
 
 
 def _open_camera_once():
@@ -224,6 +211,7 @@ def _process_loop():
     last_detections: List[dict] = []
     last_status_auth: Optional[bool] = None
     last_status_name = "No face"
+    last_encode_at = 0.0
 
     while True:
         now = time.time()
@@ -249,6 +237,16 @@ def _process_loop():
             cap = None
             time.sleep(0.05)
             continue
+
+        with _raw_lock:
+            _latest_frame_bgr = frame
+
+        # Encode at a steady rate for smooth MJPEG.
+        if STREAM_FPS > 0:
+            min_dt = 1.0 / float(STREAM_FPS)
+            if now - last_encode_at < min_dt:
+                continue
+            last_encode_at = now
 
         frame_no += 1
         # Keep native details for better landmark/encoding quality.
@@ -321,10 +319,85 @@ def _process_loop():
             label_size, _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.65, 2)
             cv2.rectangle(frame, (left, bottom - 34), (left + label_size[0] + 10, bottom), color, -1)
             cv2.putText(frame, label, (left + 5, bottom - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
+
+        if ENCODE_DOWNSCALE != 1.0:
+            try:
+                frame = cv2.resize(frame, (0, 0), fx=ENCODE_DOWNSCALE, fy=ENCODE_DOWNSCALE)
+            except Exception:
+                pass
+
         ok, jpg = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), JPEG_QUALITY])
         if ok:
             with _frame_lock:
                 _latest_jpeg = jpg.tobytes()
+
+
+def _recognition_loop():
+    # Runs face recognition on the latest frame at a bounded rate.
+    last_refresh = 0.0
+    last_run = 0.0
+    while True:
+        now = time.time()
+        if now - last_refresh >= KNOWN_FACES_REFRESH_SECONDS:
+            _refresh_known_faces()
+            last_refresh = now
+
+        if RECOGNITION_FPS > 0:
+            min_dt = 1.0 / float(RECOGNITION_FPS)
+            if now - last_run < min_dt:
+                time.sleep(0.005)
+                continue
+        last_run = now
+
+        with _raw_lock:
+            frame = None if _latest_frame_bgr is None else _latest_frame_bgr.copy()
+        if frame is None:
+            time.sleep(0.02)
+            continue
+
+        small = cv2.resize(frame, (0, 0), fx=DETECTION_SCALE, fy=DETECTION_SCALE)
+        rgb_small = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+        rgb_small = np.ascontiguousarray(rgb_small, dtype=np.uint8)
+
+        try:
+            face_locations = face_recognition.face_locations(rgb_small, number_of_times_to_upsample=1, model="hog")
+            face_encodings = face_recognition.face_encodings(rgb_small, face_locations)
+        except Exception:
+            face_locations, face_encodings = [], []
+
+        known_encodings, known_names = _snapshot_known()
+        status_auth: Optional[bool] = None
+        status_name = "No face"
+        detections: List[dict] = []
+
+        for enc, loc in zip(face_encodings, face_locations):
+            matches = face_recognition.compare_faces(known_encodings, enc, tolerance=FACE_TOLERANCE)
+            distances = face_recognition.face_distance(known_encodings, enc) if known_encodings else []
+            authorized = False
+            name = "UNKNOWN"
+            if len(distances) > 0:
+                best = int(np.argmin(distances))
+                if matches[best]:
+                    authorized = True
+                    name = known_names[best]
+
+            status_auth = authorized
+            status_name = name
+            top, right, bottom, left = loc
+            top = int(top / DETECTION_SCALE)
+            right = int(right / DETECTION_SCALE)
+            bottom = int(bottom / DETECTION_SCALE)
+            left = int(left / DETECTION_SCALE)
+
+            detections.append(
+                {
+                    "authorized": authorized,
+                    "name": name if authorized else "Unknown",
+                    "box": {"top": top, "left": left, "right": right, "bottom": bottom},
+                }
+            )
+
+        _update_status(status_auth, status_name, detections, camera="ACTIVE")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -380,7 +453,9 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     _refresh_known_faces()
     _update_status(None, "Starting", camera="DISCONNECTED")
+    # Capture/encode loop keeps stream smooth; recognition loop updates status/boxes independently.
     threading.Thread(target=_process_loop, daemon=True).start()
+    threading.Thread(target=_recognition_loop, daemon=True).start()
 
     class Reuse(socketserver.ThreadingTCPServer):
         allow_reuse_address = True

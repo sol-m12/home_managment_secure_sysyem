@@ -1,7 +1,7 @@
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
 import { jwtVerify } from "jose";
-import CameraClient from "@/components/CameraClient";
+import CameraDashboard from "@/components/CameraDashboard";
 
 async function hasValidAuthToken() {
   const authToken = (await cookies()).get("auth_token")?.value;
@@ -19,5 +19,5 @@ export default async function CameraPage() {
   if (!(await hasValidAuthToken())) {
     redirect("/auth?mode=login&next=/camera");
   }
-  return <CameraClient />;
+  return <CameraDashboard />;
 }

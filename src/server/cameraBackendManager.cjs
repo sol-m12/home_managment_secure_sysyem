@@ -17,7 +17,7 @@ function backendUrl() {
 async function isBackendReachable() {
   try {
     const controller = new AbortController();
-    const t = setTimeout(() => controller.abort(), 1200);
+    const t = setTimeout(() => controller.abort(), 3500);
     const res = await fetch(backendUrl(), { cache: "no-store", signal: controller.signal });
     clearTimeout(t);
     return res.ok;
@@ -42,7 +42,7 @@ function startBackendProcess() {
 
   const child = spawn(python, [scriptPath], {
     cwd: projectRoot,
-    env: process.env,
+    env: { ...process.env, PYTHONUNBUFFERED: "1" },
     stdio: "pipe",
     windowsHide: true,
   });
@@ -74,10 +74,11 @@ async function ensureCameraBackendReady() {
   if (await isBackendReachable()) return true;
   startBackendProcess();
 
-  const timeoutMs = 9000;
+  // dlib/face_recognition can take a while to import on Windows; wait longer.
+  const timeoutMs = 30000;
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    await new Promise((resolve) => setTimeout(resolve, 450));
+    await new Promise((resolve) => setTimeout(resolve, 600));
     if (await isBackendReachable()) return true;
   }
   return false;
