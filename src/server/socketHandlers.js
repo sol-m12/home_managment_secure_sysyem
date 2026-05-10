@@ -51,10 +51,52 @@ function setupSocketHandlers({ io, mqttService }) {
         return;
       }
 
+      if (commandKey === "DOOR") {
+        socket.emit(
+          "command-error",
+          "Door requires passcode. Use secured door controls."
+        );
+        return;
+      }
+
       try {
         mqttService.publishCommand(commandKey, action);
       } catch (error) {
         socket.emit("command-error", error.message);
+      }
+    });
+
+    socket.on("door-secured-action", async (payload = {}) => {
+      const user = await verifySocketUser(socket);
+      if (!canExecuteCommand(user, "DOOR")) {
+        socket.emit(
+          "command-error",
+          "Unauthorized. Login and ask admin for control permission."
+        );
+        return;
+      }
+
+      const action = String(payload.action || "").toUpperCase();
+      const passcode = String(payload.passcode || "").trim();
+      if (!["OPEN", "CLOSE"].includes(action)) {
+        socket.emit("command-error", "Door action must be OPEN or CLOSE.");
+        return;
+      }
+      if (!passcode) {
+        socket.emit("command-error", "Passcode is required.");
+        return;
+      }
+
+      const result = mqttService.publishDoorSecuredAction?.({ passcode, action });
+      if (!result?.ok) {
+        const reason = String(result?.reason || "unknown");
+        if (reason === "passcode-required") {
+          socket.emit("command-error", "Passcode is required.");
+        } else if (reason === "disconnected") {
+          socket.emit("command-error", "MQTT disconnected.");
+        } else {
+          socket.emit("command-error", "Failed to send secure door command.");
+        }
       }
     });
 

@@ -42,10 +42,14 @@ type SensorState = {
   fan: "ON" | "OFF";
   led: "ON" | "OFF";
   buzzer: "ON" | "OFF";
-  pir1: "MOTION" | "NO_MOTION";
-  pir2: "MOTION" | "NO_MOTION";
-  servo: "ROTATING" | "IDLE";
-  smoke: "SMOKE_DETECTED" | "NO_SMOKE";
+  doorAccess: string;
+  doorServo: string;
+  doorRelay: string;
+  /** Latest payload text from ESP (empty until first MQTT message). */
+  pir1: string;
+  pir2: string;
+  servo: string;
+  smoke: string;
   camera: "ACTIVE" | "DISCONNECTED";
   authorization: string;
   customTopics?: Record<string, string>;
@@ -81,10 +85,13 @@ const INITIAL_STATE: SensorState = {
   fan: "OFF",
   led: "OFF",
   buzzer: "OFF",
-  pir1: "NO_MOTION",
-  pir2: "NO_MOTION",
-  servo: "IDLE",
-  smoke: "NO_SMOKE",
+  doorAccess: "",
+  doorServo: "",
+  doorRelay: "",
+  pir1: "",
+  pir2: "",
+  servo: "",
+  smoke: "",
   camera: "DISCONNECTED",
   authorization: "UNKNOWN",
   customTopics: {},
@@ -108,7 +115,7 @@ const COMMAND_TOPICS: Record<CommandKey, string> = {
   LIGHT_2: "sensor/light/2",
   LIGHT_3: "sensor/light/3",
   LIGHT_ALL: "sensor/light/all",
-  DOOR: "sensor/door",
+  DOOR: "sensor/door/command",
   WINDOW: "sensor/window",
   FAN: "sensor/fan",
   BUZZER: "sensor/buzzer",
@@ -161,6 +168,28 @@ function getStatusColor(status: string) {
   return "text-rose-400";
 }
 
+const ESP_SENSOR_PLACEHOLDER = "Waiting for ESP…";
+
+function displayEspMqttValue(value: string) {
+  const t = String(value ?? "").trim();
+  return t || ESP_SENSOR_PLACEHOLDER;
+}
+
+/** Color hints for common payloads; unknown text from device uses sky. */
+function getEspSensorColor(value: string) {
+  if (!String(value ?? "").trim()) return "text-slate-500";
+  const u = String(value).toUpperCase().replace(/\s+/g, "_");
+  if (u === "SMOKE_DETECTED" || (u.includes("SMOKE") && !u.includes("NO"))) {
+    return "text-rose-400";
+  }
+  if (u === "MOTION") return "text-emerald-400";
+  if (u === "NO_MOTION") return "text-slate-400";
+  if (u === "ROTATING") return "text-emerald-400";
+  if (u === "IDLE") return "text-slate-400";
+  if (u === "NO_SMOKE") return "text-slate-400";
+  return "text-sky-300";
+}
+
 export default function DashboardClient() {
   const [state, setState] = useState<SensorState>(INITIAL_STATE);
   const [connected, setConnected] = useState(false);
@@ -204,10 +233,32 @@ export default function DashboardClient() {
   const [publishDraft, setPublishDraft] = useState<Record<string, string>>({});
   const [deleteBusyId, setDeleteBusyId] = useState<string | null>(null);
   const [saveEditBusy, setSaveEditBusy] = useState(false);
+  const [buzzerOffPending, setBuzzerOffPending] = useState(false);
+  const [doorPasscode, setDoorPasscode] = useState("");
+  const [doorAttempts, setDoorAttempts] = useState(0);
+
+  const deniedDoorAccess = /DENY|DENIED|INCORRECT|INVALID|REJECT/i;
+  const grantedDoorAccess = /ALLOW|GRANT|SUCCESS|UNLOCK|OPENED/i;
 
   useEffect(() => {
     setVoiceSupported(Boolean(getSpeechRecognitionCtor()));
   }, []);
+
+  useEffect(() => {
+    if (state.buzzer === "OFF") setBuzzerOffPending(false);
+  }, [state.buzzer]);
+
+  useEffect(() => {
+    const status = String(state.doorAccess || "").trim();
+    if (!status) return;
+    if (deniedDoorAccess.test(status)) {
+      setDoorAttempts((prev) => Math.min(prev + 1, 3));
+      return;
+    }
+    if (grantedDoorAccess.test(status)) {
+      setDoorAttempts(0);
+    }
+  }, [state.doorAccess]);
 
   useEffect(() => {
     if (!lastVoiceDisplay) return;
@@ -358,6 +409,29 @@ export default function DashboardClient() {
       return;
     }
     socket.emit("sensor-command", { commandKey, action });
+  }
+
+  function sendDoorSecuredAction(action: "OPEN" | "CLOSE") {
+    if (!canControl("DOOR")) {
+      setError("You do not have permission for this control.");
+      return;
+    }
+    if (doorAttempts >= 3) {
+      setError("Door locked after 3 incorrect passcode attempts.");
+      return;
+    }
+    const passcode = doorPasscode.trim();
+    if (!passcode) {
+      setError("Enter passcode first.");
+      return;
+    }
+    const socket = socketRef.current;
+    if (!socket?.connected) {
+      setError("Not connected to server. Run npm run dev (not next dev alone).");
+      return;
+    }
+    setError("");
+    socket.emit("door-secured-action", { action, passcode });
   }
 
   function publishCustomDevice(device: CustomDevice, payload?: string) {
@@ -782,6 +856,59 @@ export default function DashboardClient() {
           </div>
           {error ? <p className="mt-3 text-sm text-rose-400">{error}</p> : null}
 
+          <section className="mt-4 rounded-xl border border-slate-800 bg-slate-950/60 px-4 py-4">
+            <h3 className="text-sm font-semibold text-slate-100">ESP → website (status)</h3>
+            <p className="mt-1 text-xs text-slate-500">
+              Broker subscription: <code className="rounded bg-slate-900 px-1">sensor/#</code>. Match your
+              firmware topics below.
+            </p>
+            <ul className="mt-2 list-inside list-disc space-y-1 text-xs text-slate-400">
+              <li>
+                <code className="text-slate-300">sensor/smoke</code>,{" "}
+                <code className="text-slate-300">sensor/pir1</code>,{" "}
+                <code className="text-slate-300">sensor/pir2</code>,{" "}
+                <code className="text-slate-300">sensor/servo</code>
+              </li>
+              <li>
+                Relays: <code className="text-slate-300">sensor/light/1/status</code>,{" "}
+                <code className="text-slate-300">sensor/light/2/status</code>
+              </li>
+              <li>
+                Buzzer state: <code className="text-slate-300">sensor/buzzer/status</code>
+              </li>
+            </ul>
+            <h3 className="mt-4 text-sm font-semibold text-slate-100">Website → ESP (commands)</h3>
+            <ul className="mt-2 list-inside list-disc space-y-1 text-xs text-slate-400">
+              <li>
+                <code className="text-slate-300">sensor/light/1</code>,{" "}
+                <code className="text-slate-300">sensor/light/2</code>,{" "}
+                <code className="text-slate-300">sensor/light/all</code> (ON/OFF)
+              </li>
+              <li>
+                Silence alarm: <code className="text-slate-300">sensor/buzzer</code> payload{" "}
+                <code className="text-slate-300">OFF</code>
+              </li>
+            </ul>
+            <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              {(
+                [
+                  { label: "Light 1", value: state.light1, st: "sensor/light/1/status" },
+                  { label: "Light 2", value: state.light2, st: "sensor/light/2/status" },
+                  { label: "Light 3", value: state.light3, st: "sensor/light/3/status" },
+                  { label: "Buzzer", value: state.buzzer, st: "sensor/buzzer/status" },
+                ] as const
+              ).map((row) => (
+                <div key={row.label} className="rounded-lg border border-slate-800 bg-slate-900/50 px-3 py-2">
+                  <p className="text-xs text-slate-400">{row.label}</p>
+                  <p className={`text-sm font-bold ${getStatusColor(String(row.value))}`}>{row.value}</p>
+                  <p className="mt-1 truncate text-[10px] text-slate-600" title={row.st}>
+                    {row.st}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </section>
+
           {showAddCustom ? (
             <div className="mt-4 rounded-xl border border-slate-700 bg-slate-950/70 p-4">
               <h3 className="text-sm font-semibold text-slate-100">Add Custom Device / Sensor</h3>
@@ -964,8 +1091,18 @@ export default function DashboardClient() {
               >
                 <h2 className="text-lg font-medium">{COMMAND_LABELS[commandKey]}</h2>
                 <p className="mt-2 text-xs text-slate-400">
-                  MQTT topic: {COMMAND_TOPICS[commandKey]}
+                  Command (site → ESP): {COMMAND_TOPICS[commandKey]}
                 </p>
+                {commandKey === "LIGHT_1" || commandKey === "LIGHT_2" || commandKey === "LIGHT_3" ? (
+                  <p className="mt-1 text-xs text-slate-500">
+                    ESP status:{" "}
+                    {commandKey === "LIGHT_1"
+                      ? "sensor/light/1/status"
+                      : commandKey === "LIGHT_2"
+                        ? "sensor/light/2/status"
+                        : "sensor/light/3/status"}
+                  </p>
+                ) : null}
                 {commandKey !== "LIGHT_ALL" ? (
                   (() => {
                     const key = COMMAND_STATE_KEY[commandKey];
@@ -997,8 +1134,8 @@ export default function DashboardClient() {
           )}
         </div>
 
-        <div className="grid gap-4 md:grid-cols-3">
-          {(["DOOR", "WINDOW", "FAN"] as const).map((commandKey) => (
+        <div className="grid gap-4 md:grid-cols-2">
+          {(["WINDOW", "FAN"] as const).map((commandKey) => (
             <section
               key={commandKey}
               className="rounded-2xl border border-slate-700 bg-slate-900 p-5"
@@ -1035,6 +1172,85 @@ export default function DashboardClient() {
           ))}
         </div>
 
+        <section className="rounded-2xl border border-slate-700 bg-slate-900 p-5">
+          <h2 className="text-lg font-medium">Door (Passcode + Relay + Push/Pull Servo)</h2>
+          <p className="mt-2 text-xs text-slate-400">
+            Site to ESP: <code className="rounded bg-slate-950 px-1">sensor/door/passcode</code> and{" "}
+            <code className="rounded bg-slate-950 px-1">sensor/door/command</code>
+          </p>
+          <p className="mt-1 text-xs text-slate-400">
+            ESP to site: <code className="rounded bg-slate-950 px-1">sensor/door/status</code>,{" "}
+            <code className="rounded bg-slate-950 px-1">sensor/door/access</code>,{" "}
+            <code className="rounded bg-slate-950 px-1">sensor/door/relay</code>,{" "}
+            <code className="rounded bg-slate-950 px-1">sensor/door/servo</code>
+          </p>
+
+          <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {(
+              [
+                { label: "Door Status", value: state.door },
+                { label: "Access", value: displayEspMqttValue(state.doorAccess) },
+                { label: "Relay", value: displayEspMqttValue(state.doorRelay) },
+                { label: "Servo (Push/Pull)", value: displayEspMqttValue(state.doorServo) },
+              ] as const
+            ).map((row) => (
+              <div key={row.label} className="rounded-lg border border-slate-800 bg-slate-900/50 px-3 py-2">
+                <p className="text-xs text-slate-400">{row.label}</p>
+                <p className={`mt-1 text-sm font-bold ${getEspSensorColor(String(row.value))}`}>
+                  {row.value}
+                </p>
+              </div>
+            ))}
+          </div>
+
+          <div className="mt-4 flex flex-wrap items-end gap-3">
+            <div className="min-w-[220px]">
+              <label className="block text-xs uppercase tracking-wide text-slate-400">
+                Door passcode
+              </label>
+              <input
+                type="password"
+                value={doorPasscode}
+                onChange={(event) => setDoorPasscode(event.target.value)}
+                placeholder="Enter passcode"
+                className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+              />
+            </div>
+            <button
+              type="button"
+              className="rounded-md border border-emerald-400 px-3 py-2 text-sm font-medium text-emerald-100 hover:bg-emerald-500/10 disabled:opacity-40"
+              onClick={() => sendDoorSecuredAction("OPEN")}
+              disabled={!canControl("DOOR") || doorAttempts >= 3}
+            >
+              Open Door (Relay ON)
+            </button>
+            <button
+              type="button"
+              className="rounded-md border border-rose-400 px-3 py-2 text-sm font-medium text-rose-100 hover:bg-rose-500/10 disabled:opacity-40"
+              onClick={() => sendDoorSecuredAction("CLOSE")}
+              disabled={!canControl("DOOR") || doorAttempts >= 3}
+            >
+              Close Door (Relay OFF)
+            </button>
+            <button
+              type="button"
+              className="rounded-md border border-slate-500 px-3 py-2 text-sm hover:bg-slate-800"
+              onClick={() => {
+                setDoorAttempts(0);
+                setError("");
+              }}
+            >
+              Reset Attempts
+            </button>
+          </div>
+          <p className={`mt-3 text-sm ${doorAttempts >= 3 ? "text-rose-300" : "text-slate-400"}`}>
+            Attempts: {doorAttempts}/3{" "}
+            {doorAttempts >= 3
+              ? "passcode incorrect 3 times, access denied."
+              : "if passcode is incorrect, try again (max 3)."}
+          </p>
+        </section>
+
         <div className="grid gap-4 md:grid-cols-2">
           <section className="rounded-2xl border border-slate-700 bg-slate-900 p-5">
             <h2 className="text-lg font-medium">LED (Unauthorized Alert)</h2>
@@ -1047,21 +1263,40 @@ export default function DashboardClient() {
             </p>
           </section>
           <section className="rounded-2xl border border-slate-700 bg-slate-900 p-5">
-            <h2 className="text-lg font-medium">Buzzer (Unauthorized Alert)</h2>
-            <p className="mt-1 text-xs text-slate-400">MQTT topic: sensor/buzzer</p>
+            <h2 className="text-lg font-medium">Buzzer (smoke / alerts)</h2>
+            <p className="mt-1 text-xs text-slate-400">
+              ESP → site status: <code className="rounded bg-slate-950 px-1">sensor/buzzer/status</code>
+            </p>
+            <p className="mt-1 text-xs text-slate-400">
+              Site → ESP command: <code className="rounded bg-slate-950 px-1">sensor/buzzer</code> (e.g.{" "}
+              <code className="rounded bg-slate-950 px-1">OFF</code> to stop sounding)
+            </p>
             <p className={`mt-2 text-lg font-bold ${getStatusColor(state.buzzer)}`}>
               {state.buzzer}
             </p>
             <p className="mt-1 text-xs text-slate-400">
-              Active for unauthorized/smoke events. You can manually turn it off.
+              While smoke is detected the site may auto-send ON once; you can silence from here with OFF.
             </p>
             <button
               type="button"
-              className="mt-3 rounded-md border border-amber-400 px-3 py-2 text-sm font-medium text-amber-100 hover:bg-amber-500/10 disabled:opacity-40"
-              onClick={() => sendCommand("BUZZER", "OFF")}
+              className={`mt-3 rounded-md border px-3 py-2 text-sm font-medium transition-colors disabled:opacity-40 ${
+                state.buzzer === "OFF"
+                  ? "border-emerald-500 bg-emerald-600/20 text-emerald-100 hover:bg-emerald-600/30"
+                  : buzzerOffPending
+                    ? "border-sky-400 bg-sky-500/20 text-sky-100 hover:bg-sky-500/30"
+                    : "border-amber-400 bg-amber-500/10 text-amber-100 hover:bg-amber-500/20"
+              }`}
+              onClick={() => {
+                sendCommand("BUZZER", "OFF");
+                setBuzzerOffPending(true);
+              }}
               disabled={!canControl("BUZZER")}
             >
-              Turn OFF Buzzer
+              {state.buzzer === "OFF"
+                ? "Buzzer OFF (idle)"
+                : buzzerOffPending
+                  ? "Sending OFF…"
+                  : "Turn OFF buzzer (MQTT → ESP)"}
             </button>
           </section>
         </div>
@@ -1069,34 +1304,59 @@ export default function DashboardClient() {
         <div className="grid gap-4 md:grid-cols-2">
           <section className="rounded-2xl border border-slate-700 bg-slate-900 p-5">
             <h2 className="text-lg font-medium">PIR 1</h2>
-            <p className="mt-1 text-xs text-slate-400">MQTT topic: sensor/pir1</p>
-            <p className={`mt-2 text-lg font-bold ${getStatusColor(state.pir1)}`}>
-              {state.pir1 === "MOTION" ? "Motion Detected" : "No Motion"}
+            <p className="mt-1 text-xs text-slate-400">
+              ESP → site: <code className="rounded bg-slate-950 px-1">sensor/pir1</code> (subscribed via{" "}
+              <code className="rounded bg-slate-950 px-1">sensor/#</code>)
             </p>
+            <p
+              className={`mt-2 break-words text-lg font-bold ${getEspSensorColor(state.pir1)}`}
+              title={displayEspMqttValue(state.pir1)}
+            >
+              {displayEspMqttValue(state.pir1)}
+            </p>
+            <p className="mt-1 text-xs text-slate-500">Latest MQTT payload from device</p>
           </section>
           <section className="rounded-2xl border border-slate-700 bg-slate-900 p-5">
             <h2 className="text-lg font-medium">PIR 2</h2>
-            <p className="mt-1 text-xs text-slate-400">MQTT topic: sensor/pir2</p>
-            <p className={`mt-2 text-lg font-bold ${getStatusColor(state.pir2)}`}>
-              {state.pir2 === "MOTION" ? "Motion Detected" : "No Motion"}
+            <p className="mt-1 text-xs text-slate-400">
+              ESP → site: <code className="rounded bg-slate-950 px-1">sensor/pir2</code>
             </p>
+            <p
+              className={`mt-2 break-words text-lg font-bold ${getEspSensorColor(state.pir2)}`}
+              title={displayEspMqttValue(state.pir2)}
+            >
+              {displayEspMqttValue(state.pir2)}
+            </p>
+            <p className="mt-1 text-xs text-slate-500">Latest MQTT payload from device</p>
           </section>
         </div>
 
         <div className="grid gap-4 md:grid-cols-2">
           <section className="rounded-2xl border border-slate-700 bg-slate-900 p-5">
             <h2 className="text-lg font-medium">Servo</h2>
-            <p className="mt-1 text-xs text-slate-400">MQTT topic: sensor/servo</p>
-            <p className={`mt-2 text-lg font-bold ${getStatusColor(state.servo)}`}>
-              {state.servo === "ROTATING" ? "Rotating" : "Idle"}
+            <p className="mt-1 text-xs text-slate-400">
+              ESP → site: <code className="rounded bg-slate-950 px-1">sensor/servo</code>
             </p>
+            <p
+              className={`mt-2 break-words text-lg font-bold ${getEspSensorColor(state.servo)}`}
+              title={displayEspMqttValue(state.servo)}
+            >
+              {displayEspMqttValue(state.servo)}
+            </p>
+            <p className="mt-1 text-xs text-slate-500">Latest MQTT payload from device</p>
           </section>
           <section className="rounded-2xl border border-slate-700 bg-slate-900 p-5">
             <h2 className="text-lg font-medium">Smoke Sensor</h2>
-            <p className="mt-1 text-xs text-slate-400">MQTT topic: sensor/smoke</p>
-            <p className={`mt-2 text-lg font-bold ${getStatusColor(state.smoke)}`}>
-              {state.smoke === "SMOKE_DETECTED" ? "Smoke Detected" : "No Smoke"}
+            <p className="mt-1 text-xs text-slate-400">
+              ESP → site: <code className="rounded bg-slate-950 px-1">sensor/smoke</code>
             </p>
+            <p
+              className={`mt-2 break-words text-lg font-bold ${getEspSensorColor(state.smoke)}`}
+              title={displayEspMqttValue(state.smoke)}
+            >
+              {displayEspMqttValue(state.smoke)}
+            </p>
+            <p className="mt-1 text-xs text-slate-500">Latest MQTT payload from device</p>
           </section>
         </div>
 

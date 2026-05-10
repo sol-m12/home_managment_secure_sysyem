@@ -3,7 +3,7 @@ const mqtt = require("mqtt");
 const {
   COMMANDS,
   SENSOR_TOPIC_PREFIX,
-  TOPIC_TO_STATE_KEY,
+  resolveTopicToStateKey,
   STATUS_TOPICS,
 } = require("./topics");
 
@@ -12,20 +12,64 @@ const DEFAULT_STATE = {
   light2: "OFF",
   light3: "OFF",
   door: "CLOSE",
+  doorAccess: "",
+  doorServo: "",
+  doorRelay: "",
   window: "CLOSE",
   fan: "OFF",
   led: "OFF",
   buzzer: "OFF",
-  pir1: "NO_MOTION",
-  pir2: "NO_MOTION",
-  servo: "IDLE",
-  smoke: "NO_SMOKE",
+  pir1: "",
+  pir2: "",
+  servo: "",
+  smoke: "",
   camera: "DISCONNECTED",
   authorization: "UNKNOWN",
   customTopics: {},
   mqttConnected: false,
   mqttConfigured: false,
 };
+
+function parseIncomingPayload(payload) {
+  let raw = "";
+  if (Buffer.isBuffer(payload)) {
+    raw = payload.toString("utf8");
+  } else if (payload instanceof Uint8Array) {
+    raw = Buffer.from(payload).toString("utf8");
+  } else if (typeof payload === "string") {
+    raw = payload;
+  } else {
+    raw = String(payload ?? "");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const first = trimmed[0];
+  if (first === "{" || first === "[") {
+    try {
+      const j = JSON.parse(trimmed);
+      if (typeof j === "string") return j.trim();
+      if (j == null) return "";
+      const pick =
+        j.state ?? j.value ?? j.status ?? j.msg ?? j.message ?? j.data ?? j.payload;
+      if (typeof pick === "string") return pick.trim();
+      if (typeof pick === "number" || typeof pick === "boolean") return String(pick);
+      if (pick && typeof pick === "object") {
+        const inner = pick.value ?? pick.state ?? pick.status;
+        if (typeof inner === "string") return inner.trim();
+      }
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
+
+function extraMqttSubscriptions() {
+  return String(process.env.MQTT_EXTRA_SUBSCRIPTIONS || "")
+    .split(/[,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
 
 function normalizeAction(action, commandKey) {
   const normalized = String(action || "").toUpperCase();
@@ -51,10 +95,12 @@ function createMqttService({ onStateChange }) {
   let client = null;
   let tlsWarned = false;
   let smokeAlertActive = false;
+  /** After user sends buzzer OFF during smoke, do not auto-republish ON until smoke clears. */
+  let smokeBuzzerMuted = false;
   const dynamicSubscriptions = new Set();
 
   function emitState() {
-    onStateChange({ ...state });
+    onStateChange({ ...state, customTopics: { ...state.customTopics } });
   }
 
   function setMqttConnected(next) {
@@ -64,29 +110,36 @@ function createMqttService({ onStateChange }) {
   }
 
   function updateStateByTopic(topic, action) {
-    const stateKey = TOPIC_TO_STATE_KEY[topic];
+    const normalizedTopic = String(topic || "").trim();
+    const stateKey = resolveTopicToStateKey(normalizedTopic);
     if (!stateKey) {
-      state.customTopics[topic] = String(action || "");
+      state.customTopics[normalizedTopic] = String(action || "");
       emitState();
       return;
     }
     if (stateKey === "authorization") {
       state.authorization = String(action || "").toUpperCase();
+    } else if (["pir1", "pir2", "servo", "smoke", "doorAccess", "doorServo", "doorRelay"].includes(stateKey)) {
+      // Raw text from ESP (case preserved); shown on dashboard until next message.
+      state[stateKey] = String(action ?? "").trim();
     } else {
       state[stateKey] = String(action || "").toUpperCase();
     }
 
-    // Safety rule: when smoke is detected, force buzzer ON once until smoke clears.
+    // Smoke: auto buzzer ON on new alarm; respect manual OFF (smokeBuzzerMuted) until NO_SMOKE.
     if (stateKey === "smoke") {
-      const smokeState = String(action || "").toUpperCase();
+      const smokeState = String(action || "").trim().toUpperCase();
       if (smokeState === "SMOKE_DETECTED" && !smokeAlertActive) {
         smokeAlertActive = true;
-        state.buzzer = "ON";
-        if (client && client.connected) {
-          client.publish("sensor/buzzer", "ON", { qos: 0 });
+        if (!smokeBuzzerMuted) {
+          state.buzzer = "ON";
+          if (client && client.connected) {
+            client.publish(COMMANDS.BUZZER.topic, "ON", { qos: 0 });
+          }
         }
-      } else if (smokeState !== "SMOKE_DETECTED") {
+      } else if (smokeState === "NO_SMOKE") {
         smokeAlertActive = false;
+        smokeBuzzerMuted = false;
       }
     }
 
@@ -152,7 +205,15 @@ function createMqttService({ onStateChange }) {
     if (commandKey === "DOOR") state.door = action;
     if (commandKey === "WINDOW") state.window = action;
     if (commandKey === "FAN") state.fan = action;
-    if (commandKey === "BUZZER") state.buzzer = action;
+    if (commandKey === "BUZZER") {
+      state.buzzer = action;
+      if (action === "OFF" && String(state.smoke).trim().toUpperCase() === "SMOKE_DETECTED") {
+        smokeBuzzerMuted = true;
+      }
+      if (action === "ON") {
+        smokeBuzzerMuted = false;
+      }
+    }
     if (commandKey === "LED") state.led = action;
     emitState();
   }
@@ -179,9 +240,12 @@ function createMqttService({ onStateChange }) {
 
     client.on("connect", () => {
       setMqttConnected(true);
-      client.subscribe(`${SENSOR_TOPIC_PREFIX}/#`, { qos: 0 }, (err) => {
+      const subs = [`${SENSOR_TOPIC_PREFIX}/#`, ...extraMqttSubscriptions()];
+      client.subscribe(subs, { qos: 0 }, (err) => {
         if (err) {
           console.error("MQTT subscribe error:", err.message);
+        } else if (String(process.env.MQTT_DEBUG || "").toLowerCase() === "true") {
+          console.info("[MQTT] Subscribed:", subs.join(", "));
         }
       });
       for (const topic of dynamicSubscriptions) {
@@ -190,7 +254,10 @@ function createMqttService({ onStateChange }) {
     });
 
     client.on("message", (topic, payload) => {
-      const action = payload.toString();
+      const action = parseIncomingPayload(payload);
+      if (String(process.env.MQTT_DEBUG || "").toLowerCase() === "true") {
+        console.info("[MQTT]", topic, "→", action);
+      }
       updateStateByTopic(topic, action);
     });
 
@@ -251,8 +318,25 @@ function createMqttService({ onStateChange }) {
     });
   }
 
+  function publishDoorSecuredAction({ passcode, action }) {
+    const normalizedAction = normalizeAction(action, "DOOR");
+    const code = String(passcode || "").trim();
+    if (!code) return { ok: false, reason: "passcode-required" };
+    if (!["OPEN", "CLOSE"].includes(normalizedAction)) {
+      return { ok: false, reason: "invalid-action" };
+    }
+    if (!client || !client.connected) {
+      setMqttConnected(false);
+      return { ok: false, reason: "disconnected" };
+    }
+
+    client.publish(COMMANDS.DOOR_PASSCODE.topic, code, { qos: 0 });
+    client.publish(COMMANDS.DOOR.topic, normalizedAction, { qos: 0 });
+    return { ok: true };
+  }
+
   function getState() {
-    return { ...state };
+    return { ...state, customTopics: { ...state.customTopics } };
   }
 
   function publishCustomTopic(topic, payload) {
@@ -306,6 +390,7 @@ function createMqttService({ onStateChange }) {
   return {
     connect,
     publishCommand,
+    publishDoorSecuredAction,
     publishSecurityState,
     publishCustomTopic,
     registerCustomDevice,
